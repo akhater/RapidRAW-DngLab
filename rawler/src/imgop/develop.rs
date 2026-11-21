@@ -1,4 +1,4 @@
-use std::io;
+use std::{io, sync::Arc};
 
 use image::{DynamicImage, ImageBuffer};
 
@@ -87,10 +87,19 @@ impl Intermediate {
   }
 }
 
+/// A step of the caller's own on a three-colour picture as calibration is about to
+/// take it: demosaiced, its noise below black clipped, still in camera space, and
+/// given the white balance calibration will apply to it. For work that has to see
+/// each channel's own level, such as highlight reconstruction.
+pub type BeforeWhiteBalance = Arc<dyn Fn(&mut Color2D<f32, 3>, &[f32; 4]) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct RawDevelop {
   pub steps: Vec<ProcessingStep>,
   pub demosaic_algorithm: DemosaicAlgorithm,
+  /// Runs before calibration's white balance on a three-colour picture; nothing
+  /// runs there when it is `None`, the default.
+  pub before_white_balance: Option<BeforeWhiteBalance>,
 }
 
 impl Default for RawDevelop {
@@ -106,6 +115,7 @@ impl Default for RawDevelop {
         ProcessingStep::SRgb,
       ],
       demosaic_algorithm: DemosaicAlgorithm::default(),
+      before_white_balance: None,
     }
   }
 }
@@ -256,6 +266,10 @@ impl RawDevelop {
             }
 
             log::info!("Applying calibration with wb: {:?}, xyz2cam: {:?}", wb, xyz2cam);
+
+            if let (Some(step), Intermediate::ThreeColor(pixels)) = (&self.before_white_balance, &mut intermediate) {
+              step(pixels, &wb);
+            }
 
             intermediate = match intermediate {
               Intermediate::Monochrome(_) => intermediate,
@@ -455,6 +469,7 @@ mod tests {
     let develop = RawDevelop {
       steps: vec![ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::CropActiveArea],
       demosaic_algorithm,
+      ..Default::default()
     };
     three_colours(develop.develop_intermediate(raw).unwrap())
   }
@@ -546,5 +561,47 @@ mod tests {
     );
     let develop = RawDevelop { steps: vec![ProcessingStep::WhiteBalance], ..Default::default() };
     assert_eq!(three_colours(develop.develop_intermediate(&raw).unwrap()), [[0.0, 0.5, 0.75], [0.25, 0.0, 0.0]]);
+  }
+
+  /// Three colours as a calibrated develop takes them, white balance `wb`.
+  fn calibrated(values: Vec<f32>, wb: [f32; 4]) -> RawImage {
+    let mut raw = RawImage::new_with_data(
+      Camera::default(),
+      RawImageData::Float(values),
+      6,
+      1,
+      3,
+      wb,
+      RawPhotometricInterpretation::LinearRaw,
+      None,
+      Some(WhiteLevel::new(vec![1, 1, 1])),
+      false,
+    );
+    raw.color_matrix.insert(Illuminant::D65, vec![0.6, -0.1, -0.05, -0.4, 1.2, 0.2, -0.1, 0.2, 0.6]);
+    raw
+  }
+
+  /// The step sees the camera values with the white balance calibration is about
+  /// to apply, and what it writes is what calibration takes.
+  #[test]
+  fn the_step_before_white_balance_sees_camera_values_and_its_result_is_calibrated() {
+    let wb = [2.0, 1.0, 1.5, f32::NAN];
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let record = seen.clone();
+    let develop = RawDevelop {
+      steps: vec![ProcessingStep::WhiteBalance, ProcessingStep::Calibrate],
+      before_white_balance: Some(Arc::new(move |pixels: &mut Color2D<f32, 3>, wb: &[f32; 4]| {
+        *record.lock().unwrap() = Some((pixels.data.clone(), *wb));
+        pixels.data[0][1] *= 2.0;
+      })),
+      ..Default::default()
+    };
+    let stepped = three_colours(develop.develop_intermediate(&calibrated(vec![0.2, 0.3, 0.4, 0.5, 0.6, 0.7], wb)).unwrap());
+    let (values, given) = seen.lock().unwrap().take().unwrap();
+    assert_eq!(values, [[0.2, 0.3, 0.4], [0.5, 0.6, 0.7]]);
+    assert_eq!(given[..3], wb[..3]);
+    let plain = RawDevelop { before_white_balance: None, ..develop };
+    let doubled = three_colours(plain.develop_intermediate(&calibrated(vec![0.2, 0.6, 0.4, 0.5, 0.6, 0.7], wb)).unwrap());
+    assert_eq!(stepped, doubled);
   }
 }
