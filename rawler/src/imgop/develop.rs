@@ -13,7 +13,7 @@ use crate::{
 
 use super::{
   Dim2, Rect, convert_from_f32_scaled_u16,
-  raw::{clip_negative, map_3ch_to_rgb, map_4ch_to_rgb},
+  raw::{clip_at_black_balanced, clip_negative, map_3ch_to_rgb, map_4ch_to_rgb},
   sensor::bayer::{
     bilinear::Bilinear4Channel, ppg::PPGDemosaic, superpixel::{Superpixel4Channel, SuperpixelQuarterRes3Channel}, Demosaic,
   },
@@ -100,6 +100,10 @@ pub struct RawDevelop {
   /// Runs before calibration's white balance on a three-colour picture; nothing
   /// runs there when it is `None`, the default.
   pub before_white_balance: Option<BeforeWhiteBalance>,
+  /// A full-size Bayer picture's pixels below black keep their own colour, judged
+  /// with the white balance calibration applies (`raw::clip_at_black`), instead of
+  /// each channel being clipped at zero. Off by default: every develop is unchanged.
+  pub keep_colour_below_black: bool,
 }
 
 impl Default for RawDevelop {
@@ -116,11 +120,23 @@ impl Default for RawDevelop {
       ],
       demosaic_algorithm: DemosaicAlgorithm::default(),
       before_white_balance: None,
+      keep_colour_below_black: false,
     }
   }
 }
 
 impl RawDevelop {
+  /// The white balance calibration applies to `rawimage`: its coefficients, or none
+  /// when the develop has no white balance or calibration step, or the file has none.
+  fn calibration_white_balance(&self, rawimage: &RawImage) -> [f32; 4] {
+    let balances = self.steps.contains(&ProcessingStep::WhiteBalance) && self.steps.contains(&ProcessingStep::Calibrate);
+    if !balances || rawimage.wb_coeffs[0].is_nan() {
+      [1.0, 1.0, 1.0, 1.0]
+    } else {
+      rawimage.wb_coeffs
+    }
+  }
+
   /*
   pub fn linearize(rawimage: &RawImage) -> crate::Result<RgbF32> {
     todo!()
@@ -159,6 +175,7 @@ impl RawDevelop {
       _ => todo!(),
     };
 
+    let mut full_size_bayer = false;
     if self.steps.contains(&ProcessingStep::Demosaic) {
       intermediate = match &rawimage.photometric {
         RawPhotometricInterpretation::Cfa(config) => {
@@ -195,6 +212,7 @@ impl RawDevelop {
                   log::info!("RGB Bayer-like pattern detected. Applying Bayer demosaicing.");
                   match self.demosaic_algorithm {
                       DemosaicAlgorithm::Quality => {
+                          full_size_bayer = true;
                           let ppg = PPGDemosaic::new();
                           Intermediate::ThreeColor(ppg.demosaic(pixels, &config.cfa, &config.colors, roi))
                       }
@@ -232,8 +250,15 @@ impl RawDevelop {
     // sample averages its neighbours' noise, so a dark noisy area's mean rises less, and
     // white balance scales less of that rise into a colour cast. RAWmakase 4d3f6f8c:
     // crates/rawmakase-decode/src/demosaic.rs. X-Trans still clips each sample first.
+    // With keep_colour_below_black, a full-size Bayer pixel keeps its own colour
+    // (RAWmakase 23d6c1c4); the quarter-size picture keeps the clip of each channel, as
+    // RAWmakase's draft does.
     match &mut intermediate {
       Intermediate::Monochrome(pixels) => pixels.for_each(|v| v.max(0.0)),
+      Intermediate::ThreeColor(pixels) if self.keep_colour_below_black && full_size_bayer => {
+        let wb = self.calibration_white_balance(&rawimage);
+        pixels.for_each(move |p| clip_at_black_balanced(&p, &wb))
+      }
       Intermediate::ThreeColor(pixels) => pixels.for_each(|p| clip_negative(&p)),
       Intermediate::FourColor(pixels) => pixels.for_each(|p| clip_negative(&p)),
     };
@@ -256,14 +281,7 @@ impl RawDevelop {
               }
             }
 
-            let mut wb = if rawimage.wb_coeffs[0].is_nan() {
-              [1.0, 1.0, 1.0, 1.0]
-            } else {
-              rawimage.wb_coeffs
-            };
-            if !self.steps.contains(&ProcessingStep::WhiteBalance) {
-              wb = [1.0, 1.0, 1.0, 1.0];
-            }
+            let wb = self.calibration_white_balance(&rawimage);
 
             log::info!("Applying calibration with wb: {:?}, xyz2cam: {:?}", wb, xyz2cam);
 
@@ -603,5 +621,76 @@ mod tests {
     let plain = RawDevelop { before_white_balance: None, ..develop };
     let doubled = three_colours(plain.develop_intermediate(&calibrated(vec![0.2, 0.6, 0.4, 0.5, 0.6, 0.7], wb)).unwrap());
     assert_eq!(stepped, doubled);
+  }
+
+  /// A grey patch at 0.25% of white under noise eight times larger, as in a Nikon Z fc's
+  /// shadows at ISO 204,800, white balanced with red x2 and blue x1.5, so red and blue
+  /// carry more noise than green. The patch's mean colour is measured in square-root
+  /// values, as colour noise reduction averages chroma. Clipping each channel at zero
+  /// leaves it magenta; keeping each pixel's colour keeps it near grey.
+  /// RAWmakase 23d6c1c4's `noise_clipped_at_black_keeps_its_colour`, through PPG.
+  #[test]
+  fn a_full_size_bayer_pixel_below_black_keeps_its_colour() {
+    let (width, height) = (256, 256);
+    let gain = [2.0_f32, 1.0, 1.5];
+    let span = (WHITE - BLACK as u32) as f32;
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut uniform = move || {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      ((seed >> 40) as f32 + 0.5) / (1_u64 << 24) as f32
+    };
+    let samples: Vec<u16> = (0..width * height)
+      .map(|i| {
+        let c = [[0, 1], [1, 2]][(i / width) % 2][(i % width) % 2];
+        let n = (-2.0 * uniform().ln()).sqrt() * (std::f32::consts::TAU * uniform()).cos();
+        (BLACK as f32 + (0.0025 / gain[c] + n * 0.02) * span).round().clamp(0.0, u16::MAX as f32) as u16
+      })
+      .collect();
+    let mut raw = mosaic("RGGB", "RGB", samples, width, height);
+    let wb = [gain[0], gain[1], gain[2], f32::NAN];
+    raw.wb_coeffs = wb;
+    raw.color_matrix.insert(Illuminant::D65, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    let colour = |keep: bool| {
+      let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+      let record = seen.clone();
+      let develop = RawDevelop {
+        steps: vec![ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::CropActiveArea, ProcessingStep::WhiteBalance, ProcessingStep::Calibrate],
+        before_white_balance: Some(Arc::new(move |pixels: &mut Color2D<f32, 3>, _wb: &[f32; 4]| {
+          *record.lock().unwrap() = pixels.data.clone();
+        })),
+        keep_colour_below_black: keep,
+        ..Default::default()
+      };
+      develop.develop_intermediate(&raw).unwrap();
+      let mut sum = [0_f64; 3];
+      for p in seen.lock().unwrap().iter() {
+        assert!(p.iter().all(|v| *v >= 0.0), "{p:?}");
+        for c in 0..3 {
+          sum[c] += f64::from(p[c] * wb[c]).sqrt();
+        }
+      }
+      [sum[0], sum[2]].map(|v| (v / sum[1]).powi(2))
+    };
+    let [red, blue] = colour(true);
+    let [red_clipped, blue_clipped] = colour(false);
+    assert!(red < 1.35 && blue < 1.15, "kept: red/green {red:.3}, blue/green {blue:.3}");
+    assert!(red_clipped > red && blue_clipped > blue, "clipped: red/green {red_clipped:.3}, blue/green {blue_clipped:.3}");
+    eprintln!("red/green, blue/green: clipped {red_clipped:.3} {blue_clipped:.3}, kept {red:.3} {blue:.3}");
+  }
+
+  /// The quarter-size picture keeps the clip of each channel, as RAWmakase's draft does.
+  #[test]
+  fn the_quarter_size_picture_clips_each_channel_with_keep_colour_on() {
+    let mut raw = mosaic("RGGB", "RGB", random_noise(64, 64, 20, 60), 64, 64);
+    raw.wb_coeffs = [2.0, 1.0, 1.5, f32::NAN];
+    let develop = |keep: bool| RawDevelop {
+      steps: vec![ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::CropActiveArea],
+      demosaic_algorithm: DemosaicAlgorithm::Speed,
+      keep_colour_below_black: keep,
+      ..Default::default()
+    };
+    assert_eq!(three_colours(develop(true).develop_intermediate(&raw).unwrap()), three_colours(develop(false).develop_intermediate(&raw).unwrap()));
   }
 }

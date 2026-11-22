@@ -40,6 +40,48 @@ pub fn clip_negative<const N: usize>(pix: &[f32; N]) -> [f32; N] {
   pix.map(|p| if p < 0.0 { 0.0 } else { p })
 }
 
+/// Clips a white-balanced pixel below black, keeping its colour. Its brightness is
+/// that of clipping each channel at zero, `(R + 2G + B) / 4` of the clipped channels,
+/// but its colour is the pixel's own, pulled toward grey just far enough that no
+/// channel is negative (grey when its own luminance is not above zero). Clipping each
+/// channel on its own raises red and blue, which white balance gives the most noise,
+/// more than green, and very high ISO deep shadows turn magenta.
+///
+/// RAWmakase 23d6c1c4: `clip_at_black` in crates/rawmakase-decode/src/demosaic.rs.
+pub fn clip_at_black(pix: &[f32; 3]) -> [f32; 3] {
+  let lowest = pix[0].min(pix[1]).min(pix[2]);
+  if lowest >= 0.0 {
+    return *pix;
+  }
+  let luminance = |p: [f32; 3]| (p[0] + 2.0 * p[1] + p[2]) * 0.25;
+  let target = luminance(clip_negative(pix));
+  let own = luminance(*pix);
+  if own <= 0.0 {
+    return [target; 3];
+  }
+  let keep = own / (own - lowest);
+  let scale = target / own;
+  let pulled = pix.map(|v| (own + (v - own) * keep) * scale);
+  // An infinite sample beside a negative one makes the pull NaN: such a pixel is
+  // clipped per channel.
+  if pulled.iter().all(|v| v.is_finite()) {
+    clip_negative(&pulled)
+  } else {
+    clip_negative(pix)
+  }
+}
+
+/// `clip_at_black` for a pixel in camera space, judged as it will be once `wb`
+/// balances it: balanced, clipped, and taken back. A white balance that cannot be
+/// taken back (zero or not finite) clips each channel.
+pub fn clip_at_black_balanced(pix: &[f32; 3], wb: &[f32; 4]) -> [f32; 3] {
+  if !wb[..3].iter().all(|c| c.is_finite() && *c > 0.0) {
+    return clip_negative(pix);
+  }
+  let balanced = clip_at_black(&[pix[0] * wb[0], pix[1] * wb[1], pix[2] * wb[2]]);
+  [balanced[0] / wb[0], balanced[1] / wb[1], balanced[2] / wb[2]]
+}
+
 /// Clip only overflow values > 1.0
 pub fn clip_overflow<const N: usize>(pix: &[f32; N]) -> [f32; N] {
   pix.map(|p| if p > 1.0 { 1.0 } else { p })
@@ -283,6 +325,41 @@ pub fn rotate_90(src: &[u16], dst: &mut [u16], width: usize, height: usize) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A pixel clipped at black is as bright as clipping each channel at zero makes
+  /// it, keeps the order of its channels, and is grey when its own luminance is not
+  /// above zero. RAWmakase 23d6c1c4's own test.
+  #[test]
+  fn clip_at_black_keeps_the_brightness_of_a_channel_clip() {
+    let luminance = |p: [f32; 3]| (p[0] + 2.0 * p[1] + p[2]) * 0.25;
+    for p in [[-0.02, 0.01, 0.03], [0.05, -0.01, 0.02], [0.01, 0.02, -0.04]] {
+      let q = clip_at_black(&p);
+      let want = luminance(clip_negative(&p));
+      assert!((luminance(q) - want).abs() < 1e-6, "{p:?} -> {q:?}");
+      assert!(q.iter().all(|v| *v >= 0.0), "{q:?}");
+      for (i, j) in [(0, 1), (1, 2), (0, 2)] {
+        assert_eq!(p[i] < p[j], q[i] < q[j], "{p:?} -> {q:?}");
+      }
+    }
+    let q = clip_at_black(&[-0.03, 0.01, -0.02]);
+    assert!(q.iter().all(|v| (v - 0.005).abs() < 1e-6), "{q:?}");
+    assert_eq!(clip_at_black(&[0.1, 0.2, 0.3]), [0.1, 0.2, 0.3]);
+    assert_eq!(clip_at_black(&[f32::INFINITY, -0.01, 0.02]), [f32::INFINITY, 0.0, 0.02]);
+  }
+
+  /// In camera space the clip is judged on the balanced pixel, and a balance that
+  /// cannot be taken back clips each channel.
+  #[test]
+  fn clip_at_black_balanced_judges_the_balanced_pixel() {
+    let wb = [2.0, 1.0, 1.5, f32::NAN];
+    let q = clip_at_black_balanced(&[-0.01, 0.005, -0.004], &wb);
+    let balanced = [q[0] * wb[0], q[1] * wb[1], q[2] * wb[2]];
+    let direct = clip_at_black(&[-0.02, 0.005, -0.006]);
+    for c in 0..3 {
+      assert!((balanced[c] - direct[c]).abs() < 1e-7, "{balanced:?} vs {direct:?}");
+    }
+    assert_eq!(clip_at_black_balanced(&[-0.01, 0.02, 0.03], &[0.0, 1.0, 1.0, 1.0]), [0.0, 0.02, 0.03]);
+  }
 
   /// LinearRaw with a 2x2 black level pattern of three samples (12 values, as
   /// in phone DNGs with BlackLevelRepeatDim 2x2) and one white level per sample
