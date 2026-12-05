@@ -665,9 +665,15 @@ pub(crate) fn plain_image_from_ifd(ifd: &IFD, rawsource: &RawSource) -> Result<R
         (CompressionMethod::None, DataMode::Tiles) => {
           decode_tiles::<f32>(&mut pixbuf, rawsource, ifd, PackedDecompressor::new(bits, endian))?;
         }
-        (CompressionMethod::Deflate, DataMode::Tiles) => {
-          let predictor = fetch_tiff_tag!(ifd, TiffCommonTag::Predictor).force_u16(0);
-          decode_tiles::<f32>(&mut pixbuf, rawsource, ifd, DeflateDecompressor::new(cpp, predictor, bits, endian))?;
+        // Follows dnglab e8f03dbac: strips too, a missing Predictor is 1 (none),
+        // and an unsupported predictor or bit depth is an error.
+        (CompressionMethod::Deflate, data_mode) => {
+          let predictor = ifd.get_entry(TiffCommonTag::Predictor).map(|tag| tag.force_u16(0)).unwrap_or(1);
+          let dc = DeflateDecompressor::new(cpp, predictor, bits, endian).map_err(RawlerError::DecoderFailed)?;
+          match data_mode {
+            DataMode::Strips => decode_strips::<f32>(&mut pixbuf, rawsource, ifd, dc)?,
+            DataMode::Tiles => decode_tiles::<f32>(&mut pixbuf, rawsource, ifd, dc)?,
+          }
         }
         _ => {
           return Err(RawlerError::DecoderFailed(format!(
