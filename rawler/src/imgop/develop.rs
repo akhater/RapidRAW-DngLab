@@ -104,10 +104,10 @@ pub struct RawDevelop {
   /// with the white balance calibration applies (`raw::clip_at_black`), instead of
   /// each channel being clipped at zero. Off by default: every develop is unchanged.
   pub keep_colour_below_black: bool,
-  /// A colour the camera matrix puts outside sRGB keeps its hue, pulled toward grey
-  /// (`raw::clip_toward_max`, RAWmakase 51416770), instead of each channel being
-  /// clipped at zero. Off by default: every develop is unchanged.
-  pub keep_hue_out_of_gamut: bool,
+  /// The channels the camera matrix makes negative (a colour outside sRGB) are
+  /// left in, for the caller to bring into gamut, instead of each being clipped at
+  /// zero. Off by default: every develop is unchanged.
+  pub keep_negative_colour: bool,
 }
 
 impl Default for RawDevelop {
@@ -125,7 +125,7 @@ impl Default for RawDevelop {
       demosaic_algorithm: DemosaicAlgorithm::default(),
       before_white_balance: None,
       keep_colour_below_black: false,
-      keep_hue_out_of_gamut: false,
+      keep_negative_colour: false,
     }
   }
 }
@@ -296,8 +296,8 @@ impl RawDevelop {
 
             intermediate = match intermediate {
               Intermediate::Monochrome(_) => intermediate,
-              Intermediate::ThreeColor(pixels) => Intermediate::ThreeColor(map_3ch_to_rgb(&pixels, &wb, xyz2cam, self.keep_hue_out_of_gamut)),
-              Intermediate::FourColor(pixels) => Intermediate::ThreeColor(map_4ch_to_rgb(&pixels, &wb, xyz2cam, self.keep_hue_out_of_gamut)),
+              Intermediate::ThreeColor(pixels) => Intermediate::ThreeColor(map_3ch_to_rgb(&pixels, &wb, xyz2cam, self.keep_negative_colour)),
+              Intermediate::FourColor(pixels) => Intermediate::ThreeColor(map_4ch_to_rgb(&pixels, &wb, xyz2cam, self.keep_negative_colour)),
             };
         } else {
             log::warn!("Color matrix found but has invalid length. Skipping calibration.");

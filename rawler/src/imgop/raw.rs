@@ -113,32 +113,11 @@ pub fn clip_euclidean_norm_avg<const N: usize>(pix: &[f32; N]) -> [f32; N] {
   clip_negative(pix)
 }
 
-/// Brings a colour the camera matrix put outside the output gamut (a channel below
-/// zero) back inside it, keeping its hue: the pixel is pulled along the line toward
-/// the grey of its largest channel, just far enough that no channel is negative. The
-/// largest channel stays where it was, and so does a colour inside the gamut. Clipping
-/// each channel at zero instead turns saturated narrowband light (LEDs, stage light)
-/// toward another hue: purple and blue go electric blue, amber goes yellow.
-///
-/// RAWmakase 51416770: `clamp_gamut_hue_preserving` in
-/// crates/rawmakase-model/src/camera_profiles/mod.rs.
-pub fn clip_toward_max(pix: &[f32; 3]) -> [f32; 3] {
-  let max = pix[0].max(pix[1]).max(pix[2]);
-  let min = pix[0].min(pix[1]).min(pix[2]);
-  if min < 0.0 && max > 0.0 {
-    let span = max - min;
-    if span > 0.0 && span.is_finite() {
-      let keep = max / span;
-      return pix.map(|c| (max - (max - c) * keep).max(0.0));
-    }
-  }
-  clip_negative(pix)
-}
-
-/// What the camera matrix leaves: [`clip_toward_max`] with `keep_hue`, else each
-/// channel clipped at zero.
-fn into_gamut(pix: &[f32; 3], keep_hue: bool) -> [f32; 3] {
-  if keep_hue { clip_toward_max(pix) } else { clip_euclidean_norm_avg(pix) }
+/// What the camera matrix leaves: each channel clipped at zero, or with
+/// `keep_negative` every channel as it came out, for the caller to bring into
+/// gamut.
+fn into_gamut(pix: &[f32; 3], keep_negative: bool) -> [f32; 3] {
+  if keep_negative { *pix } else { clip_euclidean_norm_avg(pix) }
 }
 
 /// Correct data by blacklevel and whitelevel on CFA (bayer) data.
@@ -262,7 +241,7 @@ pub fn correct_blacklevel_cfa(raw: &mut [f32], width: usize, _height: usize, bla
 }
 
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-pub(crate) fn map_3ch_to_rgb(src: &Color2D<f32, 3>, wb_coeff: &[f32; 4], xyz2cam: [[f32; 3]; 4], keep_hue: bool) -> RgbF32 {
+pub(crate) fn map_3ch_to_rgb(src: &Color2D<f32, 3>, wb_coeff: &[f32; 4], xyz2cam: [[f32; 3]; 4], keep_negative: bool) -> RgbF32 {
   let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
   let cam2rgb = pseudo_inverse(rgb2cam);
 
@@ -281,7 +260,7 @@ pub(crate) fn map_3ch_to_rgb(src: &Color2D<f32, 3>, wb_coeff: &[f32; 4], xyz2cam
         cam2rgb[1][0] * r + cam2rgb[1][1] * g + cam2rgb[1][2] * b,
         cam2rgb[2][0] * r + cam2rgb[2][1] * g + cam2rgb[2][2] * b,
       ];
-      into_gamut(&srgb, keep_hue)
+      into_gamut(&srgb, keep_negative)
     })
     .collect_into_vec(&mut out);
 
@@ -289,7 +268,7 @@ pub(crate) fn map_3ch_to_rgb(src: &Color2D<f32, 3>, wb_coeff: &[f32; 4], xyz2cam
 }
 
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
-pub(crate) fn map_4ch_to_rgb(src: &Color2D<f32, 4>, wb_coeff: &[f32; 4], xyz2cam: [[f32; 3]; 4], keep_hue: bool) -> RgbF32 {
+pub(crate) fn map_4ch_to_rgb(src: &Color2D<f32, 4>, wb_coeff: &[f32; 4], xyz2cam: [[f32; 3]; 4], keep_negative: bool) -> RgbF32 {
   let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
   let cam2rgb = pseudo_inverse(rgb2cam);
 
@@ -309,7 +288,7 @@ pub(crate) fn map_4ch_to_rgb(src: &Color2D<f32, 4>, wb_coeff: &[f32; 4], xyz2cam
         cam2rgb[1][0] * ch0 + cam2rgb[1][1] * ch1 + cam2rgb[1][2] * ch2 + cam2rgb[1][3] * ch3,
         cam2rgb[2][0] * ch0 + cam2rgb[2][1] * ch1 + cam2rgb[2][2] * ch2 + cam2rgb[2][3] * ch3,
       ];
-      into_gamut(&srgb, keep_hue)
+      into_gamut(&srgb, keep_negative)
     })
     .collect_into_vec(&mut out);
 
@@ -354,35 +333,10 @@ pub fn rotate_90(src: &[u16], dst: &mut [u16], width: usize, height: usize) {
 mod tests {
   use super::*;
 
-  /// RAWmakase 51416770's test, on linear sRGB: a colour outside the gamut comes back
-  /// with no negative channel, its largest channel where it was and its middle channel
-  /// at the same place between the others; it scales with exposure; a colour inside
-  /// the gamut is untouched.
+  /// The flag leaves the camera matrix's negative channels in; off, each channel
+  /// is clipped at zero as before.
   #[test]
-  fn clip_toward_max_keeps_hue() {
-    let purple = [0.161, -0.172, 0.617];
-    let q = clip_toward_max(&purple);
-    assert!(q.iter().all(|v| *v >= 0.0), "{q:?}");
-    assert_eq!(q[2], purple[2]);
-    let place = |p: [f32; 3]| (p[0] - p[1]) / (p[2] - p[1]);
-    assert!(q[1].abs() < 1e-6, "{q:?}");
-    assert!((place(q) - place(purple)).abs() < 1e-5, "{purple:?} -> {q:?}");
-    let doubled = clip_toward_max(&purple.map(|v| v * 2.0));
-    for c in 0..3 {
-      assert!((doubled[c] - 2.0 * q[c]).abs() < 1e-6, "{doubled:?} vs {q:?}");
-    }
-    for inside in [[0.18, 0.20, 0.16], [0.0, 0.3, 0.9], [2.0, 1.5, 0.0]] {
-      assert_eq!(clip_toward_max(&inside), inside);
-    }
-    // Nothing positive to pull toward, or a span that is not finite: each channel clips.
-    assert_eq!(clip_toward_max(&[-0.1, -0.2, 0.0]), [0.0, 0.0, 0.0]);
-    assert_eq!(clip_toward_max(&[f32::INFINITY, -0.1, 0.2]), [f32::INFINITY, 0.0, 0.2]);
-  }
-
-  /// The flag chooses the pull after the camera matrix; off, each channel is clipped
-  /// at zero as before.
-  #[test]
-  fn map_3ch_to_rgb_pulls_toward_max_only_when_asked() {
+  fn map_3ch_to_rgb_keeps_negative_channels_only_when_asked() {
     // A camera matrix laid out as the develop lays out a three-colour one.
     let mut xyz2cam = [[0.0; 3]; 4];
     xyz2cam[..3].copy_from_slice(&[[0.8309, -0.1786, -0.1095], [-0.4851, 1.2736, 0.2353], [-0.0956, 0.1911, 0.5534]]);
@@ -395,13 +349,12 @@ mod tests {
     assert!(open.iter().any(|v| *v < 0.0), "the sample must leave sRGB: {open:?}");
     let kept = map_3ch_to_rgb(&src, &wb, xyz2cam, true).data[0];
     let clipped = map_3ch_to_rgb(&src, &wb, xyz2cam, false).data[0];
-    let (want_kept, want_clipped) = (clip_toward_max(&open), clip_negative(&open));
+    let want_clipped = clip_negative(&open);
     for c in 0..3 {
-      assert!((kept[c] - want_kept[c]).abs() < 1e-5, "{kept:?} vs {want_kept:?}");
+      assert!((kept[c] - open[c]).abs() < 1e-5, "{kept:?} vs {open:?}");
       assert!((clipped[c] - want_clipped[c]).abs() < 1e-5, "{clipped:?} vs {want_clipped:?}");
     }
-    assert_ne!(kept, clipped);
-    assert!(!crate::imgop::develop::RawDevelop::default().keep_hue_out_of_gamut);
+    assert!(!crate::imgop::develop::RawDevelop::default().keep_negative_colour);
   }
 
   /// A pixel clipped at black is as bright as clipping each channel at zero makes
