@@ -258,6 +258,14 @@ impl RawImageData {
     }
   }
 
+  /// The samples as f32, unscaled; a float image is moved, not copied.
+  pub fn into_f32(self) -> Vec<f32> {
+    match self {
+      Self::Integer(data) => convert_to_f32_unscaled(&data),
+      Self::Float(data) => data,
+    }
+  }
+
   pub fn force_integer(&mut self) {
     if let Self::Float(data) = self {
       *self = Self::Integer(convert_from_f32_scaled_u16(data, 0, u16::MAX));
@@ -507,25 +515,26 @@ impl RawImage {
   /// demosaicing.
   /// Internal blacklevel and whitelevel is reset to 0.0 and 1.0 to match image data.
   pub fn apply_scaling(&mut self) -> crate::Result<()> {
-    let mut pixels = self.data.as_f32();
-    match &self.photometric {
+    // The samples are taken out of the image and put back, so a float image is
+    // scaled where it is and not copied first.
+    let mut pixels = std::mem::replace(&mut self.data, RawImageData::Float(Vec::new())).into_f32();
+    let scaled = match &self.photometric {
       RawPhotometricInterpretation::BlackIsZero => todo!(),
       RawPhotometricInterpretation::Cfa(config) => {
         correct_blacklevel_cfa(
-          pixels.to_mut(),
+          &mut pixels,
           self.width,
           self.height,
           &self.blacklevel.as_bayer_array(),
           &self.whitelevel.as_bayer_array(),
           !config.cfa.is_rgb() || config.cfa.is_xtrans(),
         );
-        self.data = RawImageData::Float(pixels.into_owned());
+        Ok(())
       }
-      RawPhotometricInterpretation::LinearRaw => {
-        correct_blacklevel_pattern(pixels.to_mut(), self.width, self.cpp, &self.blacklevel, &self.whitelevel)?;
-        self.data = RawImageData::Float(pixels.into_owned());
-      }
-    }
+      RawPhotometricInterpretation::LinearRaw => correct_blacklevel_pattern(&mut pixels, self.width, self.cpp, &self.blacklevel, &self.whitelevel),
+    };
+    self.data = RawImageData::Float(pixels);
+    scaled?;
     self.blacklevel.levels.iter_mut().for_each(|x| *x = Rational::new(0, 1));
     self.whitelevel.0.iter_mut().for_each(|x| *x = 1);
     Ok(())

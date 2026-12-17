@@ -1913,6 +1913,7 @@ dependencies = [
  "approx",
  "backtrace",
  "bitstream-io 4.5.0",
+ "bytemuck",
  "byteorder",
  "chrono 0.4.41",
  "clap",

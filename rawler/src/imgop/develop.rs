@@ -7,13 +7,31 @@ use crate::{
   decoders::RawMetadata,
   formats::tiff::{DirectoryWriter, TiffWriter},
   pixarray::{Color2D, PixF32},
-  rawimage::RawPhotometricInterpretation,
+  rawimage::{RawImageData, RawPhotometricInterpretation},
   tags::{ExifTag, TiffCommonTag},
 };
 
+/// `samples` as three-sample pixels, without a copy when the allocation allows
+/// (its capacity a multiple of three, as it is for a buffer made of pixels), by
+/// a copy otherwise. A trailing partial pixel is dropped either way.
+fn into_pixels3(samples: Vec<f32>) -> Vec<[f32; 3]> {
+  match bytemuck::allocation::try_cast_vec::<f32, [f32; 3]>(samples) {
+    Ok(pixels) => pixels,
+    Err((_, samples)) => samples.chunks_exact(3).map(|x| [x[0], x[1], x[2]]).collect(),
+  }
+}
+
+/// `into_pixels3` for four samples.
+fn into_pixels4(samples: Vec<f32>) -> Vec<[f32; 4]> {
+  match bytemuck::allocation::try_cast_vec::<f32, [f32; 4]>(samples) {
+    Ok(pixels) => pixels,
+    Err((_, samples)) => samples.chunks_exact(4).map(|x| [x[0], x[1], x[2], x[3]]).collect(),
+  }
+}
+
 use super::{
   Dim2, Rect, convert_from_f32_scaled_u16,
-  raw::{clip_at_black_balanced, clip_negative, map_3ch_to_rgb, map_4ch_to_rgb},
+  raw::{clip_at_black_balanced, clip_negative, map_3ch_to_rgb_in_place, map_4ch_to_rgb},
   sensor::bayer::{
     bilinear::Bilinear4Channel, ppg::PPGDemosaic, superpixel::{Superpixel4Channel, SuperpixelQuarterRes3Channel}, Demosaic,
   },
@@ -160,23 +178,24 @@ impl RawDevelop {
   /// If demosaic is disabled or camera raw is monochrome, the TIFF
   /// has only one color channel.
   pub fn develop_intermediate(&self, rawimage: &RawImage) -> crate::Result<Intermediate> {
-    let mut rawimage = rawimage.clone();
+    self.develop_intermediate_owned(rawimage.clone())
+  }
+
+  /// `develop_intermediate`, taking the raw image by value: its samples become
+  /// the intermediate's pixels without a copy, and calibration works in place,
+  /// so a three-colour picture is held about twice (the samples, then the
+  /// calibrated pixels) instead of four times. The result is the same, bit for bit.
+  pub fn develop_intermediate_owned(&self, mut rawimage: RawImage) -> crate::Result<Intermediate> {
     if self.steps.contains(&ProcessingStep::Rescale) {
       rawimage.apply_scaling()?;
     }
 
+    // The samples are moved out of the image, which keeps its geometry and metadata.
+    let samples = std::mem::replace(&mut rawimage.data, RawImageData::Float(Vec::new())).into_f32();
     let mut intermediate = match rawimage.cpp {
-      1 => Intermediate::Monochrome(PixF32::new_with(rawimage.data.as_f32().into_owned(), rawimage.width, rawimage.height)),
-      3 => Intermediate::ThreeColor(Color2D::<f32, 3>::new_with(
-        rawimage.data.as_f32().chunks_exact(3).map(|x| [x[0], x[1], x[2]]).collect(),
-        rawimage.width,
-        rawimage.height,
-      )),
-      4 => Intermediate::FourColor(Color2D::<f32, 4>::new_with(
-        rawimage.data.as_f32().chunks_exact(4).map(|x| [x[0], x[1], x[2], x[3]]).collect(),
-        rawimage.width,
-        rawimage.height,
-      )),
+      1 => Intermediate::Monochrome(PixF32::new_with(samples, rawimage.width, rawimage.height)),
+      3 => Intermediate::ThreeColor(Color2D::<f32, 3>::new_with(into_pixels3(samples), rawimage.width, rawimage.height)),
+      4 => Intermediate::FourColor(Color2D::<f32, 4>::new_with(into_pixels4(samples), rawimage.width, rawimage.height)),
       _ => todo!(),
     };
 
@@ -296,7 +315,10 @@ impl RawDevelop {
 
             intermediate = match intermediate {
               Intermediate::Monochrome(_) => intermediate,
-              Intermediate::ThreeColor(pixels) => Intermediate::ThreeColor(map_3ch_to_rgb(&pixels, &wb, xyz2cam, self.keep_negative_colour)),
+              Intermediate::ThreeColor(mut pixels) => {
+                map_3ch_to_rgb_in_place(&mut pixels, &wb, xyz2cam, self.keep_negative_colour);
+                Intermediate::ThreeColor(pixels)
+              }
               Intermediate::FourColor(pixels) => Intermediate::ThreeColor(map_4ch_to_rgb(&pixels, &wb, xyz2cam, self.keep_negative_colour)),
             };
         } else {
@@ -697,5 +719,87 @@ mod tests {
       ..Default::default()
     };
     assert_eq!(three_colours(develop(true).develop_intermediate(&raw).unwrap()), three_colours(develop(false).develop_intermediate(&raw).unwrap()));
+  }
+
+  /// The bits of every sample of an intermediate and its size.
+  fn bits(intermediate: Intermediate) -> (usize, usize, Vec<u32>) {
+    match intermediate {
+      Intermediate::Monochrome(p) => (p.width, p.height, p.data.iter().map(|v| v.to_bits()).collect()),
+      Intermediate::ThreeColor(p) => (p.width, p.height, p.data.iter().flatten().map(|v| v.to_bits()).collect()),
+      Intermediate::FourColor(p) => (p.width, p.height, p.data.iter().flatten().map(|v| v.to_bits()).collect()),
+    }
+  }
+
+  fn with_matrix(mut raw: RawImage) -> RawImage {
+    raw.wb_coeffs = [2.0, 1.0, 1.5, f32::NAN];
+    raw.color_matrix.insert(Illuminant::D65, vec![0.8309, -0.1786, -0.1095, -0.4851, 1.2736, 0.2353, -0.0956, 0.1911, 0.5534]);
+    raw
+  }
+
+  /// The by-value develop gives the borrowed develop's samples, bit for bit, and
+  /// leaves the borrowed image as it was.
+  #[test]
+  fn owned_and_borrowed_develop_give_identical_bits() {
+    let steps = |extra: &[ProcessingStep]| {
+      let mut steps = vec![ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::CropActiveArea, ProcessingStep::WhiteBalance, ProcessingStep::Calibrate];
+      steps.extend_from_slice(extra);
+      steps
+    };
+    let mut cases = Vec::new();
+    // A Bayer mosaic, full size and quarter size, with and without the options that change calibration.
+    for algorithm in [DemosaicAlgorithm::Quality, DemosaicAlgorithm::Speed] {
+      for (keep_below_black, keep_negative) in [(false, false), (true, true)] {
+        let develop = RawDevelop {
+          steps: steps(&[ProcessingStep::CropDefault, ProcessingStep::SRgb]),
+          demosaic_algorithm: algorithm,
+          keep_colour_below_black: keep_below_black,
+          keep_negative_colour: keep_negative,
+          ..Default::default()
+        };
+        cases.push((develop, with_matrix(mosaic("RGGB", "RGB", random_noise(64, 48, 300, 400), 64, 48))));
+      }
+    }
+    // Without a demosaic or a matrix, and a three-colour float picture already demosaiced.
+    cases.push((RawDevelop { steps: vec![ProcessingStep::Rescale], ..Default::default() }, mosaic("RGGB", "RGB", random_noise(8, 8, 300, 100), 8, 8)));
+    let mut three = with_matrix(mosaic("RGGB", "RGB", Vec::new(), 8, 8));
+    three.cpp = 3;
+    three.photometric = RawPhotometricInterpretation::LinearRaw;
+    three.blacklevel = BlackLevel::new(&[BLACK], 1, 1, 1);
+    three.data = RawImageData::Float((0..8 * 8 * 3).map(|i| BLACK as f32 + (i * 37 % 1000) as f32).collect());
+    cases.push((RawDevelop { keep_negative_colour: true, ..Default::default() }, three.clone()));
+    // Its allocation is longer than its length by a part of a pixel: the cast cannot apply.
+    let mut odd = three.clone();
+    odd.data = RawImageData::Float({
+      let mut v: Vec<f32> = Vec::with_capacity(8 * 8 * 3 + 1);
+      v.extend((0..8 * 8 * 3).map(|i| BLACK as f32 + (i * 37 % 1000) as f32));
+      v
+    });
+    cases.push((RawDevelop::default(), odd));
+
+    for (n, (develop, raw)) in cases.into_iter().enumerate() {
+      let borrowed = bits(develop.develop_intermediate(&raw).unwrap());
+      let owned = bits(develop.develop_intermediate_owned(raw.clone()).unwrap());
+      assert_eq!(borrowed, owned, "case {n}");
+    }
+  }
+
+  #[test]
+  fn samples_become_pixels_in_place_when_the_allocation_allows() {
+    let samples: Vec<f32> = (0..30).map(|v| v as f32).collect();
+    let at = samples.as_ptr();
+    let pixels = into_pixels3(samples);
+    assert_eq!(pixels.as_ptr().cast::<f32>(), at, "moved, not copied");
+    assert_eq!(pixels[3], [9.0, 10.0, 11.0]);
+    let samples: Vec<f32> = (0..32).map(|v| v as f32).collect();
+    let at = samples.as_ptr();
+    let pixels = into_pixels4(samples);
+    assert_eq!(pixels.as_ptr().cast::<f32>(), at, "moved, not copied");
+    assert_eq!(pixels[7], [28.0, 29.0, 30.0, 31.0]);
+    // A capacity that is not a whole number of pixels is copied, a partial pixel dropped.
+    let mut samples: Vec<f32> = Vec::with_capacity(31);
+    samples.extend((0..29).map(|v| v as f32));
+    let pixels = into_pixels3(samples);
+    assert_eq!(pixels.len(), 9);
+    assert_eq!(pixels[8], [24.0, 25.0, 26.0]);
   }
 }

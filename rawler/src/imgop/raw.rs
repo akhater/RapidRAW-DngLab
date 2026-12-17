@@ -250,21 +250,38 @@ pub(crate) fn map_3ch_to_rgb(src: &Color2D<f32, 3>, wb_coeff: &[f32; 4], xyz2cam
   src
     .pixels()
     .par_iter()
-    .map(|pix| {
-      // We apply wb coeffs on the fly
-      let r = pix[0] * wb_coeff[0];
-      let g = pix[1] * wb_coeff[1];
-      let b = pix[2] * wb_coeff[2];
-      let srgb = [
-        cam2rgb[0][0] * r + cam2rgb[0][1] * g + cam2rgb[0][2] * b,
-        cam2rgb[1][0] * r + cam2rgb[1][1] * g + cam2rgb[1][2] * b,
-        cam2rgb[2][0] * r + cam2rgb[2][1] * g + cam2rgb[2][2] * b,
-      ];
-      into_gamut(&srgb, keep_negative)
-    })
+    .map(|pix| camera_to_rgb_3ch(pix, wb_coeff, &cam2rgb, keep_negative))
     .collect_into_vec(&mut out);
 
   RgbF32::new_with(out, src.width, src.height)
+}
+
+/// `map_3ch_to_rgb` on the pixels where they are: the same arithmetic, without
+/// a second buffer.
+#[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+pub(crate) fn map_3ch_to_rgb_in_place(src: &mut Color2D<f32, 3>, wb_coeff: &[f32; 4], xyz2cam: [[f32; 3]; 4], keep_negative: bool) {
+  let rgb2cam = normalize(multiply(&xyz2cam, &SRGB_TO_XYZ_D65));
+  let cam2rgb = pseudo_inverse(rgb2cam);
+
+  src
+    .pixels_mut()
+    .par_iter_mut()
+    .for_each(|pix| *pix = camera_to_rgb_3ch(pix, wb_coeff, &cam2rgb, keep_negative));
+}
+
+/// One pixel of `map_3ch_to_rgb`.
+#[inline(always)]
+fn camera_to_rgb_3ch(pix: &[f32; 3], wb_coeff: &[f32; 4], cam2rgb: &[[f32; 4]; 3], keep_negative: bool) -> [f32; 3] {
+  // We apply wb coeffs on the fly
+  let r = pix[0] * wb_coeff[0];
+  let g = pix[1] * wb_coeff[1];
+  let b = pix[2] * wb_coeff[2];
+  let srgb = [
+    cam2rgb[0][0] * r + cam2rgb[0][1] * g + cam2rgb[0][2] * b,
+    cam2rgb[1][0] * r + cam2rgb[1][1] * g + cam2rgb[1][2] * b,
+    cam2rgb[2][0] * r + cam2rgb[2][1] * g + cam2rgb[2][2] * b,
+  ];
+  into_gamut(&srgb, keep_negative)
 }
 
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
