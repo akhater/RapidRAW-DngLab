@@ -1176,9 +1176,10 @@ pub(crate) fn decompress_12le_unpacked_left_aligned(buf: &[u8], width: usize, he
 /// P0 = u16::from_le(B1:B0) & 0x3FFF
 /// ```
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
+// Candidate: a dummy decode reads no pixels, so it does not need them (header-only callers).
 pub(crate) fn decompress_14le_unpacked(buf: &[u8], width: usize, height: usize, dummy: bool) -> std::result::Result<PixU16, String> {
   let need = height * width * 2;
-  if buf.len() < need {
+  if !dummy && buf.len() < need {
     return Err(format!("decompress_14le_unpacked(): buffer too short ({} < {})", buf.len(), need));
   }
   decompress_lines_fn(
@@ -1213,7 +1214,7 @@ pub(crate) fn decompress_14le_unpacked(buf: &[u8], width: usize, height: usize, 
 #[multiversion(targets("x86_64+avx+avx2", "x86+sse", "aarch64+neon"))]
 pub(crate) fn decompress_14le_unpacked_padded(buf: &[u8], width: usize, height: usize, stripsize: usize, dummy: bool) -> std::result::Result<PixU16, String> {
   let need = height * stripsize;
-  if buf.len() < need {
+  if !dummy && buf.len() < need {
     return Err(format!("decompress_14le_unpacked_padded(): buffer too short ({} < {})", buf.len(), need));
   }
   decompress_lines_fn(
