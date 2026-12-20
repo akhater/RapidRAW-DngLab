@@ -227,8 +227,17 @@ impl<'a> Decoder for ArwDecoder<'a> {
     img.orientation = Orientation::from_tiff(self.tiff.root_ifd());
 
     if cpp == 3 && !arq {
-      // For debayer images, we assume WB coeffs already applied
-      img.wb_coeffs = [1.0, 1.0, 1.0, f32::NAN];
+      // Sony M-size and S-size small RAWs (YCbCr): the camera baked white balance gains into the
+      // samples, not the whole as-shot balance. Tag 0x7039 of the raw IFD holds three rationals whose
+      // denominators are those gains (Adobe DNG Converter's AnalogBalance, normalized to green);
+      // what is left to apply is the as-shot balance divided by them. Without the tag the as-shot
+      // balance is applied as it is, as Adobe DNG Converter does.
+      let baked = raw.get_entry(0x7039_u16).and_then(|entry| match &entry.value {
+        Value::Rational(rationals) => baked_gains(&rationals.iter().map(|r| (r.n, r.d)).collect::<Vec<_>>()),
+        _ => None,
+      });
+      img.wb_coeffs = residual_wb(params.wb, baked);
+      img.analog_balance = baked.map(|gains| gains.to_vec());
     }
 
     if let Some(raw_image_size) = self.get_raw_image_size(raw)? {
@@ -820,6 +829,22 @@ fn arw6_levels(black: [u16; 4], white: u16) -> Result<([u16; 4], u16)> {
   Ok(([double(black[0])?, double(black[1])?, double(black[2])?, double(black[3])?], double(white)?))
 }
 
+/// The white balance gains baked into a small RAW's samples, from the (numerator, denominator) pairs of
+/// tag 0x7039: the denominators, normalized to green. RAWmakase def9a7a5 (crates/rawmakase-raw/src/container/arw.rs).
+fn baked_gains(rationals: &[(u32, u32)]) -> Option<[f32; 3]> {
+  if rationals.len() != 3 || rationals.iter().any(|&(_, d)| d == 0) {
+    return None;
+  }
+  let green = rationals[1].1 as f64;
+  Some(std::array::from_fn(|c| (rationals[c].1 as f64 / green) as f32))
+}
+
+/// The as-shot white balance `wb` (green 1) left to apply after `baked` gains.
+fn residual_wb(wb: [f32; 4], baked: Option<[f32; 3]>) -> [f32; 4] {
+  let baked = baked.unwrap_or([1.0; 3]);
+  [wb[0] / baked[0], wb[1] / baked[1], wb[2] / baked[2], f32::NAN]
+}
+
 fn normalize_wb(raw_wb: [f32; 4]) -> [f32; 4] {
   debug!("ARW raw wb: {:?}", raw_wb);
   // We never have more then RGB colors so far (no RGBE etc.)
@@ -1107,5 +1132,44 @@ mod arq_tests {
     assert_eq!(deciphered_lens_id(&data, 3), None);
     assert_eq!(deciphered_lens_id(&data, 4), None);
     assert_eq!(deciphered_lens_id(&[], 0x4b), None);
+  }
+}
+
+#[cfg(test)]
+mod small_raw_wb_tests {
+  use super::*;
+
+  fn near(a: &[f32], b: &[f32]) {
+    for (x, y) in a.iter().zip(b) {
+      assert!((x - y).abs() < 1e-5, "{a:?} != {b:?}");
+    }
+  }
+
+  /// Real ILCE-7CR M-size values at 5600 K (RAWmakase def9a7a5, its test
+  /// small_raw_tag_7039_sets_analog_balance_and_residual_wb): the denominators of 0x7039 are the baked gains.
+  #[test]
+  fn tag_7039_sets_the_baked_gains_and_the_residual_balance() {
+    let baked = baked_gains(&[(2688, 2814), (1024, 1024), (1636, 1549)]).unwrap();
+    near(&baked, &[2814. / 1024., 1.0, 1549. / 1024.]);
+    let wb = normalize_wb([2688.0, 1024.0, 1024.0, 1636.0]);
+    let residual = residual_wb(wb, Some(baked));
+    near(&residual[..3], &[2688. / 2814., 1.0, 1636. / 1549.]);
+    assert!(residual[3].is_nan());
+  }
+
+  /// Only the denominators matter.
+  #[test]
+  fn the_numerators_of_tag_7039_are_ignored() {
+    let baked = baked_gains(&[(1000, 2150), (1000, 1120), (1000, 2050)]).unwrap();
+    near(&baked, &[2150. / 1120., 1.0, 2050. / 1120.]);
+  }
+
+  /// With no tag, or a zero denominator, the as-shot balance is applied as it is.
+  #[test]
+  fn without_the_tag_the_as_shot_balance_is_applied_whole() {
+    assert!(baked_gains(&[(2688, 2814), (1024, 0), (1636, 1549)]).is_none());
+    assert!(baked_gains(&[(1, 1), (1, 1)]).is_none());
+    let wb = normalize_wb([2688.0, 1024.0, 1024.0, 1636.0]);
+    near(&residual_wb(wb, None)[..3], &wb[..3]);
   }
 }
